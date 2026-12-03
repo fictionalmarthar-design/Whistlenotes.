@@ -1,0 +1,18 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import worker from './worker.mjs';
+const secret='example-only-test-secret-123';
+let calls=0;
+const env={BETA_ACCESS_CODE:secret,AI:{run:async(model,args)=>{calls++; assert.match(model,/llama/); assert.equal(args.max_tokens,900); assert.equal(args.messages.length,2); return {response:'Mocked AI answer'};}},ASSETS:{fetch:async()=>new Response('frontend')}};
+const endpoint='https://whistlenote.example/api/analyze';
+const request=(body={text:'Hello',mode:'Explain'},options={})=>new Request(endpoint,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+secret,...options.headers},body:JSON.stringify(body)});
+test('health and static assets',async()=>{assert.deepEqual(await (await worker.fetch(new Request('https://whistlenote.example/api/health'),env)).json(),{ready:true});assert.equal(await (await worker.fetch(new Request('https://whistlenote.example/'),env)).text(),'frontend');});
+test('missing configuration fails closed',async()=>{assert.equal((await worker.fetch(request(),{...env,BETA_ACCESS_CODE:''})).status,503);});
+test('wrong code denied',async()=>{assert.equal((await worker.fetch(request(undefined,{headers:{Authorization:'Bearer wrong'}}),env)).status,401);});
+test('cross-origin denied',async()=>{assert.equal((await worker.fetch(request(undefined,{headers:{Origin:'https://other.example'}}),env)).status,403);});
+test('method and unknown route rejected',async()=>{assert.equal((await worker.fetch(new Request(endpoint),env)).status,405);assert.equal((await worker.fetch(new Request('https://whistlenote.example/api/nope'),env)).status,404);});
+test('all 4 modes call AI and return text',async()=>{const before=calls;for(const mode of ['Simplify','Summarize','Explain','Action plan']){const r=await worker.fetch(request({text:'Example',mode}),env);assert.equal(r.status,200);assert.equal((await r.json()).answer,'Mocked AI answer');}assert.equal(calls-before,4);});
+test('invalid input rejected',async()=>{for(const body of [null,{text:'',mode:'Explain'},{text:'x'.repeat(12001),mode:'Explain'},{text:'x',mode:'toString'}])assert.equal((await worker.fetch(request(body),env)).status,400);});
+test('oversized request rejected',async()=>{assert.equal((await worker.fetch(request({text:'x'.repeat(90000),mode:'Explain'}),env)).status,413);});
+test('invalid JSON and content type rejected',async()=>{const r=new Request(endpoint,{method:'POST',headers:{Authorization:'Bearer '+secret,'Content-Type':'application/json'},body:'{'});assert.equal((await worker.fetch(r,env)).status,400);assert.equal((await worker.fetch(request(undefined,{headers:{'Content-Type':'text/plain'}}),env)).status,415);});
+test('provider failure and empty output handled',async()=>{assert.equal((await worker.fetch(request(),{...env,AI:{run:async()=>{throw Error('test')}}})).status,503);assert.equal((await worker.fetch(request(),{...env,AI:{run:async()=>({response:''})}})).status,502);});
